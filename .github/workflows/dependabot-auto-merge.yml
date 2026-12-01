@@ -1,0 +1,90 @@
+# Auto-merge Dependabot patch/minor (and grouped) PRs after PR Checks succeed.
+# Triggered via workflow_run so "Re-run jobs" on PR Checks also works.
+# Major version bumps are skipped (manual review / Hermes).
+# Direct merge is used because allow_auto_merge is unavailable.
+
+name: Dependabot auto-merge
+
+on:
+  workflow_run:
+    workflows:
+      - PR Checks
+    types:
+      - completed
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+jobs:
+  dependabot:
+    runs-on: ubuntu-latest
+    if: >
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request'
+    steps:
+      - name: Resolve Dependabot PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          PR=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" --jq 'map(select(.state == "open")) | .[0].number // empty')
+          if [[ -z "${PR}" ]]; then
+            echo "No open PR for ${HEAD_SHA}; skip"
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          AUTHOR=$(gh pr view "${PR}" --repo "${REPO}" --json author --jq .author.login)
+          TITLE=$(gh pr view "${PR}" --repo "${REPO}" --json title --jq .title)
+          echo "PR #${PR} author=${AUTHOR} title=${TITLE}"
+          echo "pr=${PR}" >> "${GITHUB_OUTPUT}"
+          echo "title=${TITLE}" >> "${GITHUB_OUTPUT}"
+          # gh returns app/dependabot; actor/event sometimes use dependabot[bot]
+          case "${AUTHOR}" in
+            dependabot|dependabot\[bot\]|app/dependabot) ;;
+            *)
+              echo "Not a Dependabot PR; skip"
+              echo "skip=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+              ;;
+          esac
+          echo "skip=false" >> "${GITHUB_OUTPUT}"
+
+      - name: Detect major update
+        id: major
+        if: steps.pr.outputs.skip != 'true'
+        env:
+          TITLE: ${{ steps.pr.outputs.title }}
+        run: |
+          set -euo pipefail
+          # Grouped updates are minor/patch-only per dependabot.yml
+          if echo "${TITLE}" | grep -qi 'group'; then
+            echo "Grouped update; treat as non-major"
+            echo "is_major=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [[ "${TITLE}" =~ from[[:space:]]+v?([0-9]+)([.][0-9A-Za-z.-]+)*[[:space:]]+to[[:space:]]+v?([0-9]+) ]]; then
+            FROM_MAJOR="${BASH_REMATCH[1]}"
+            TO_MAJOR="${BASH_REMATCH[3]}"
+            if [[ "${FROM_MAJOR}" != "${TO_MAJOR}" ]]; then
+              echo "Major bump detected (${FROM_MAJOR} -> ${TO_MAJOR}); skip"
+              echo "is_major=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+          echo "is_major=false" >> "${GITHUB_OUTPUT}"
+
+      - name: Merge Dependabot PR
+        if: steps.pr.outputs.skip != 'true' && steps.major.outputs.is_major != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ steps.pr.outputs.pr }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh pr merge "${PR}" --repo "${REPO}" --squash --delete-branch
+          echo "Merged PR #${PR}"
