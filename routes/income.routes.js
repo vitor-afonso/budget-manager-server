@@ -5,6 +5,7 @@ const mongoose = require('mongoose');
 const Month = require('../models/Month.model');
 const Income = require('../models/Income.model');
 const { isAuthenticated } = require('./../middleware/jwt.middleware');
+const updateWithCreationDate = require('../utils/updateWithCreationDate');
 
 /************************** CREATE INCOME *********************************/
 
@@ -66,9 +67,7 @@ router.patch('/incomes/:incomeId', isAuthenticated, async (req, res, next) => {
       res.status(401).json({ message: 'Specified incomeId is not valid' });
       return;
     }
-    let response = await Income.findByIdAndUpdate(incomeId, req.body, {
-      new: true,
-    });
+    const response = await updateWithCreationDate(Income, incomeId, req.body);
 
     res.status(200).json(response);
   } catch (error) {
